@@ -3,6 +3,7 @@ package iavl
 import (
 	"bytes"
 	crand "crypto/rand"
+	"errors"
 	"fmt"
 	"math"
 	"sort"
@@ -210,6 +211,48 @@ func TestIAVLStoreNoNilSet(t *testing.T) {
 	require.Panics(t, func() { iavlStore.Set([]byte(""), []byte("value")) }, "setting an empty key should panic")
 
 	require.Panics(t, func() { iavlStore.Set([]byte("key"), nil) }, "setting a nil value should panic")
+}
+
+// failingDB is a DB whose reads fail while failGet is set.
+type failingDB struct {
+	dbm.DB
+	failGet     bool
+	failedReads int
+}
+
+func (db *failingDB) Get(key []byte) ([]byte, error) {
+	if db.failGet {
+		db.failedReads++
+		return nil, errors.New("disk read error")
+	}
+	return db.DB.Get(key)
+}
+
+func TestIAVLStoreSetTreeError(t *testing.T) {
+	db := &failingDB{DB: dbm.NewMemDB()}
+	newAlohaTree(t, db)
+
+	// reopen the committed tree so that Set has to read its nodes from the DB
+	reopen := func() *Store {
+		tree := iavl.NewMutableTree(wrapper.NewDBWrapper(db), cacheSize, false, log.NewNopLogger())
+		_, err := tree.Load()
+		require.NoError(t, err)
+		return UnsafeNewStore(tree)
+	}
+
+	iavlStore := reopen()
+	db.failGet = true
+	require.Panics(t, func() { iavlStore.Set([]byte("key"), []byte("value")) }, "a failed tree set should panic")
+	require.Positive(t, db.failedReads)
+	db.failGet = false
+
+	// the same Set on a healthy store writes and keeps the committed keys
+	iavlStore = reopen()
+	iavlStore.Set([]byte("key"), []byte("value"))
+	require.Equal(t, []byte("value"), iavlStore.Get([]byte("key")))
+	for k, v := range treeData {
+		require.Equal(t, []byte(v), iavlStore.Get([]byte(k)))
+	}
 }
 
 func TestIAVLIterator(t *testing.T) {
